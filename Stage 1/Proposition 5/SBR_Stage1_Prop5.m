@@ -14,7 +14,7 @@ function result = SBR_Stage1_Prop5(dataFile)
 %
 % THIS SCRIPT DOES NOT RECOVER A_est OR B_est DURING SYNTHESIS:
 %   X = X0c*Q;  F = X1c*Q;  Y = U0c*Q.
-%   Solve the nominal discrete-time data-dependent bounded-real LMI,
+%   Minimize the common quadratic cost subject to the direct-data BRL,
 %   then K5 = Y/X and Acl_data = F/X.
 %
 % CRITICAL DISTINCTION FROM THE PAPER'S ROBUST PROPOSITION 5:
@@ -32,7 +32,7 @@ function result = SBR_Stage1_Prop5(dataFile)
 %   LMI: [ X, F, Ew, 0; F', X, 0, X*Cz';
 %          Ew', 0, gamma*I, 0; 0, Cz*X, 0, gamma*I ] > 0.
 %   The earlier legacy Prop. 5 numerical code used different E_w/C_z,
-%   an extra trace(X)=1 constraint, and a different Y bound. Those are
+%   an extra trace(X)=1 constraint, and a Y bound. Those are
 %   intentionally not carried into this FAIR-COMPARISON Stage 1 version.
 %   No saturation, disturbance reset, or reference ramp during Stage 1.
 %
@@ -77,10 +77,14 @@ if isempty(dataFile) || ~isfile(dataFile)
            'SBR_Stage1_Prop3_DataMatrix.mat.']);
 end
 dataFile = char(dataFile);
-D = load(dataFile,'X0','X1','U0','Ts');
+D = load(dataFile,'X0','X1','U0','Ts','gamma_bound','design_objective');
 required = {'X0','X1','U0','Ts'};
 assert(all(isfield(D,required)), ...
     'Data file must contain X0, X1, U0, and Ts.');
+assert(isfield(D,'gamma_bound') && isfield(D,'design_objective') && ...
+    strcmp(D.design_objective,'quadratic_cost_with_fixed_dissipativity_bound'), ...
+    'Regenerate the dataset with the revised Stage 1 Proposition 3 script.');
+gamma_bound = D.gamma_bound; % identical bound, no independent tuning
 X0 = D.X0; X1 = D.X1; U0 = D.U0; Ts = D.Ts;
 [n,Tdata] = size(X0);
 [nu,Tu] = size(U0);
@@ -132,169 +136,112 @@ fprintf('Original data: %d samples, rank %d/%d, cond %.3e\n', ...
 fprintf('SVD compression: %d basis columns, rank %d/%d, cond %.3e\n', ...
     size(Zc,2),rankCompressed,requiredRank,condCompressed);
 
-%% 3. DIRECT-DATA NOMINAL BOUNDED-REAL SDP (NUMERICALLY REDUCED)
-% IMPORTANT: NO A OR B MATRICES ARE RECOVERED IN THE DESIGN.
-% With rank(Zc)=5, the identity Zc*Q=[Y; X] determines Q uniquely.
-% Eliminate Q algebraically BEFORE constructing the SDP. This removes
-% 20 redundant SDP unknowns plus the 16 scalar equalities X0c*Q=X.
-% The controller remains DIRECT DATA-DRIVEN:
-%       Q = Zc^{-1}*[Y;X], F = X1c*Q, K5=Y/X.
-% This change is exactly equivalent for full-rank, noiseless data.
+%% 3. DIRECT-DATA QUADRATIC-COST SDP WITH DISSIPATIVITY
 Ew = 0.05*eye(n);
 Cz = diag([0.2,0.05,1,0.2]);
-nw = size(Ew,2);
-nz = size(Cz,1);
-Q_state = diag([10,1,300,1]); % NOMINAL EVALUATION METRIC ONLY
-R_input = eye(nu);           % NOT the dissipativity objective
-x_init = [0;0;pi/4;0];
-x_target = zeros(n,1);
-
-if exist('sdpvar','file')~=2 || exist('optimize','file')~=2
-    error('YALMIP with SDPT3 is required to solve the bounded-real SDP.');
-end
-
-% Zc is known and near-orthogonal after the SVD-based compression.
-% Compute the inverse numerically; do NOT use an sdpvar matrix inverse.
-Zc_inv = Zc\eye(requiredRank);
-X = sdpvar(n,n,'symmetric');
-Y = sdpvar(nu,n,'full');        % Y=K5*X; feedback sign is IN K5
-Gamma = sdpvar(1,1);
-Qexpr = Zc_inv*[Y;X];          % AFFINE IN (X,Y); no Q decision variable
-F = X1c*Qexpr;                % DIRECT-DATA closed-loop product
-
-% Same bound selection used for Stage 1 Prop. 3 and Stage 1 Prop. 4.
+nw = size(Ew,2); nz = size(Cz,1);
+Q_state = diag([10,1,300,1]); R_input = eye(nu);
+x_init = [0;0;pi/4;0]; x_target = zeros(n,1);
+% Same quadratic-cost SDP as Stage 1 Props. 1 and 2.
+% P is the state Gramian bound, Y=K*P, Z_u bounds K*P*K'.
+W_regularizer = 1e-4;
+W0 = x_init*x_init' + W_regularizer*eye(n);
+eps_P = 1e-7;
+eps_stability = 1e-7;
 eps_X = 1e-5;
 eps_BRL = 1e-5;
-gamma_min = 1e-4;
-Ymax = 5;                     % bound on Y=K5*X, NOT on K5
-
-BRL = [ X,             F,              Ew,               zeros(n,nz);
-        F',            X,              zeros(n,nw),      X*Cz';
-        Ew',           zeros(nw,n),    Gamma*eye(nw),    zeros(nw,nz);
-        zeros(nz,n),   Cz*X,           zeros(nz,nw),    Gamma*eye(nz)];
-constraints = [X >= eps_X*eye(n), ...
-               Gamma >= gamma_min, ...
-               BRL >= eps_BRL*eye(size(BRL,1)), ...
-               -Ymax <= Y <= Ymax];
-
-%% 4. SOLVE; IF MINIMIZATION BREAKS, FIND A VERIFIED FEASIBLE GAMMA
-% SDPT3 termination -7 is a numerical failure, NOT an infeasibility proof.
-% NEVER accept variables from a failed SDP. First attempt the exact
-% minimum-gamma problem with the reduced data-dependent formulation.
-ops = sdpsettings('solver','sdpt3','verbose',1,'removeequalities',1);
-sol = optimize(constraints,Gamma,ops);
-haveCertificate = false;
-gamma_is_optimized = false;
-solver_info = sol.info;
-solve_mode = 'optimal gamma minimization';
-
-if sol.problem == 0
-    [haveCertificate,cert] = p5_validate_certificate( ...
-        value(X),value(Y),value(Gamma), ...
-        Zc_inv,X0c,X1c,U0c,Ew,Cz,eps_X,eps_BRL,gamma_min,Ymax);
-    if haveCertificate
-        gamma_is_optimized = true;
-    else
-        fprintf(2,'Primary solve returned an invalid certificate: %s\n',cert.reason);
-    end
-else
-    fprintf(2,'SDPT3 gamma minimization: %s (code %d).\n', ...
-        sol.info,sol.problem);
+% No separate bound on Y: it is scale-dependent, not a force bound.
+% Fixed gamma_bound and positive tau allow the original BRL certificate
+% X=P/tau to share the gain K=Y/P without imposing a fixed scale on P.
+assert(isscalar(gamma_bound) && isfinite(gamma_bound) && gamma_bound>0, ...
+    'Invalid common disturbance attenuation bound.');
+if exist('sdpvar','file')~=2 || exist('optimize','file')~=2
+    error('YALMIP and SDPT3 are required.');
+end
+P = sdpvar(n,n,'symmetric');
+Y = sdpvar(nu,n,'full');
+Z_u = sdpvar(nu,nu,'symmetric');
+tau = sdpvar(1,1);
+Zc_inv = Zc\eye(requiredRank);
+Qexpr = Zc_inv*[Y;P];
+F = X1c*Qexpr; % direct data only; no A/B recovery
+LMI_stability = [P,F; F',P];
+LMI_gramian = [P-W0,F; F',P];
+LMI_effort = [Z_u,Y; Y',P];
+% Multiply the standard BRL in X=P/tau, Y_brl=Y/tau by tau>0.
+% gamma_bound is fixed, so every block is affine in the SDP variables.
+BRL_scaled = [P,F,tau*Ew,zeros(n,nz); ...
+              F',P,zeros(n,nw),P*Cz'; ...
+              tau*Ew',zeros(nw,n),gamma_bound*tau*eye(nw),zeros(nw,nz); ...
+              zeros(nz,n),Cz*P,zeros(nz,nw),gamma_bound*tau*eye(nz)];
+constraints = [P >= eps_P*eye(n), ...
+    LMI_stability >= eps_stability*eye(2*n), ...
+    LMI_gramian >= 0, LMI_effort >= 0, ...
+    tau >= 1e-8, P >= eps_X*tau*eye(n), ...
+    BRL_scaled >= eps_BRL*tau*eye(2*n+nw+nz)];
+objective = trace(Q_state*P) + trace(R_input*Z_u);
+ops = sdpsettings('solver','sdpt3','verbose',1);
+sol = optimize(constraints,objective,ops);
+if sol.problem ~= 0
+    error('Prop. 5 quadratic-cost/dissipativity SDP failed at gamma=%g: %s. Do not silently relax the shared bound.', ...
+        gamma_bound,sol.info);
 end
 
-if ~haveCertificate
-    % A feasibility solve with a fixed gamma is often better conditioned
-    % than minimizing gamma all the way to a numerically marginal boundary.
-    % This fallback produces a CERTIFIED FEASIBLE upper bound, not a
-    % claim of an optimizer or a robust uncertain-plant guarantee.
-    fprintf('\nTrying fixed-gamma BRL feasibility (still direct-data) ...\n');
-    gamma_list = [2 3 4 5 6 8 10 15 20 30 50 100];
-    ops_feas = sdpsettings('solver','sdpt3','verbose',0,'removeequalities',1);
-    hi = NaN;
-    lo = 0;
-    for idx=1:numel(gamma_list)
-        trial_gamma = gamma_list(idx);
-        BRL_trial = [ X,           F,               Ew,                 zeros(n,nz);
-                      F',          X,               zeros(n,nw),       X*Cz';
-                      Ew',         zeros(nw,n),     trial_gamma*eye(nw),zeros(nw,nz);
-                      zeros(nz,n), Cz*X,           zeros(nz,nw),       trial_gamma*eye(nz)];
-        trial_constraints = [X >= eps_X*eye(n), ...
-            BRL_trial >= eps_BRL*eye(size(BRL_trial,1)), ...
-            -Ymax <= Y <= Ymax];
-        trial_sol = optimize(trial_constraints,[],ops_feas);
-        good = false;
-        if trial_sol.problem==0
-            [good,trial_cert] = p5_validate_certificate( ...
-                value(X),value(Y),trial_gamma, ...
-                Zc_inv,X0c,X1c,U0c,Ew,Cz, ...
-                eps_X,eps_BRL,gamma_min,Ymax);
-        end
-        if good
-            fprintf('  gamma = %.6g: VERIFIED FEASIBLE\n',trial_gamma);
-            hi = trial_gamma;
-            cert = trial_cert;
-            haveCertificate = true;
-            break;
-        else
-            fprintf('  gamma = %.6g: not verified feasible (%s)\n', ...
-                trial_gamma,trial_sol.info);
-            lo = trial_gamma;
-        end
-    end
-    if haveCertificate
-        % Bisection improves the feasible upper bound, but bisection
-        % failure does not invalidate the last verified candidate.
-        for iter=1:10
-            trial_gamma = (lo+hi)/2;
-            if trial_gamma<gamma_min, break; end
-            BRL_trial = [ X,           F,               Ew,                 zeros(n,nz);
-                          F',          X,               zeros(n,nw),       X*Cz';
-                          Ew',         zeros(nw,n),     trial_gamma*eye(nw),zeros(nw,nz);
-                          zeros(nz,n), Cz*X,           zeros(nz,nw),       trial_gamma*eye(nz)];
-            trial_constraints = [X >= eps_X*eye(n), ...
-                BRL_trial >= eps_BRL*eye(size(BRL_trial,1)), ...
-                -Ymax <= Y <= Ymax];
-            trial_sol = optimize(trial_constraints,[],ops_feas);
-            good = false;
-            if trial_sol.problem==0
-                [good,trial_cert] = p5_validate_certificate( ...
-                    value(X),value(Y),trial_gamma, ...
-                    Zc_inv,X0c,X1c,U0c,Ew,Cz, ...
-                    eps_X,eps_BRL,gamma_min,Ymax);
-            end
-            if good
-                hi=trial_gamma;
-                cert=trial_cert;
-            else
-                lo=trial_gamma;
-            end
-        end
-        solve_mode = 'fixed-gamma feasibility plus bisection';
-        solver_info = 'Verified feasible upper bound; optimality unverified';
-        fprintf('Feasibility fallback: certified gamma upper bound %.8g\n',cert.gamma);
-    else
-        error(['Prop. 5 Stage 1: failed to obtain a VERIFIED feasible ' ...
-               'direct-data BRL solution. Try another SDP solver such ' ...
-               'as MOSEK/SeDuMi, check the Prop. 3 data and check SDP scaling.']);
-    end
+%% 4. VERIFY QUADRATIC-COST AND DISSIPATIVITY CERTIFICATES
+P_val = value(P); P_val = (P_val+P_val')/2;
+Y_cost = value(Y);
+Z_val = value(Z_u); Z_val = (Z_val+Z_val')/2;
+tau_val = value(tau);
+if any(~isfinite([P_val(:);Y_cost(:);Z_val(:);tau_val])) || tau_val<=0
+    error('Invalid numerical SDP certificate.');
 end
-
-%% 4A. EXTRACT ONLY THE VERIFIED NUMERICAL CERTIFICATE
-X_val = cert.X;
-Y_val = cert.Y;
-Q_val = cert.Q;
-F_val = cert.F;
-gamma_val = cert.gamma;
-BRL_val = cert.BRL;
-min_eig_X = cert.min_eig_X;
-min_eig_BRL = cert.min_eig_BRL;
-max_abs_Y = cert.max_abs_Y;
-equality_residual = cert.equality_residual;
-K5 = Y_val/X_val;                 % SIGNED GAIN: u(k)=K5*x(k)
+Q_cost = Zc_inv*[Y_cost;P_val];
+F_cost = X1c*Q_cost;
+LMI_stab_val = [P_val,F_cost;F_cost',P_val];
+LMI_gram_val = [P_val-W0,F_cost;F_cost',P_val];
+LMI_effort_val = [Z_val,Y_cost;Y_cost',P_val];
+min_eig_P = min(eig(P_val));
+min_eig_stability = min(eig((LMI_stab_val+LMI_stab_val')/2));
+min_eig_gramian = min(eig((LMI_gram_val+LMI_gram_val')/2));
+min_eig_effort = min(eig((LMI_effort_val+LMI_effort_val')/2));
+psd_tol = 1e-7*max([1,norm(LMI_gram_val,'fro'),norm(LMI_effort_val,'fro')]);
+if min_eig_P<=0 || min_eig_stability<=0 || min_eig_gramian < -psd_tol || ...
+        min_eig_effort < -psd_tol || rcond(P_val)<=1e-12
+    error('Quadratic-cost SDP numerical certificate check failed.');
+end
+% Export normalized BRL variables under the original result.X/result.Y
+% names for compatibility. result.P_val/result.Y_val are cost variables.
+X_val = P_val/tau_val;
+Y_val = Y_cost/tau_val;
+F_val = F_cost/tau_val;
+gamma_val = gamma_bound;
+BRL_val = [X_val,F_val,Ew,zeros(n,nz); ...
+           F_val',X_val,zeros(n,nw),X_val*Cz'; ...
+           Ew',zeros(nw,n),gamma_val*eye(nw),zeros(nw,nz); ...
+           zeros(nz,n),Cz*X_val,zeros(nz,nw),gamma_val*eye(nz)];
+BRL_val = (BRL_val+BRL_val')/2;
+min_eig_X = min(eig(X_val));
+min_eig_BRL = min(eig(BRL_val));
+max_abs_Y = max(abs(Y_val(:)));
+if min_eig_X < eps_X/2 || min_eig_BRL < eps_BRL/2 || rcond(X_val)<=1e-12
+    error('Normalized bounded-real certificate failed its numerical margin check.');
+end
+K5 = Y_cost/P_val; % SIGNED FEEDBACK u=K*x
+P_storage = gamma_val*(X_val\eye(n));
+J_bound = trace(Q_state*P_val)+trace(R_input*Z_val);
+fprintf('Quadratic-cost bound J_bound = %.9g; fixed gamma bound = %.9g\n',J_bound,gamma_val);
+Q_val = Q_cost/tau_val;
+equality_residual = norm(X0c*Q_val-X_val,'fro');
+assert(equality_residual<=1e-7*max(1,norm(X_val,'fro')) && ...
+    norm(U0c*Q_val-Y_val,'fro')<=1e-7*max(1,norm(Y_val,'fro')), ...
+    'Direct-data parameterization failed numerical validation.');
 Acl_data = F_val/X_val;
 cl_eigs_data = eig(Acl_data);
 rho_data = max(abs(cl_eigs_data));
-P_storage = X_val\eye(n);
+assert(rho_data<1,'Data-implied closed loop is not Schur stable.');
+gamma_is_optimized = false;
+solve_mode = 'quadratic-cost minimization at prescribed gamma';
+solver_info = sol.info;
 
 % Numerical check of the induced gain. A grid test is NOT a proof:
 % the independently validated bounded-real LMI is the certificate.
@@ -435,8 +382,23 @@ end
 
 %% 8. SAVE GAIN, CERTIFICATE, VALIDATION, METRICS FOR STAGE 2 PROP. 5
 result = struct();
+% Common objective and its complete certificate (not gamma minimization).
+result.design_objective = 'quadratic_cost_with_fixed_dissipativity_bound';
+result.gamma_bound = gamma_bound;
+result.gamma_is_optimized = false;
+result.P_val = P_val; result.Y_val = Y_cost; result.Z_val = Z_val;
+result.W0 = W0; result.W_regularizer = W_regularizer;
+result.J_bound = J_bound; result.tau = tau_val;
+result.P_storage = P_storage; result.BRL = BRL_val;
+result.eps_P = eps_P; result.eps_stability = eps_stability;
+result.min_eig_P = min_eig_P;
+result.min_eig_stability = min_eig_stability;
+result.min_eig_gramian = min_eig_gramian;
+result.min_eig_effort = min_eig_effort;
+result.solver_info = sol.info;
+
 result.stage=1; result.proposition=5;
-result.design_type='nominal direct-data discrete-time bounded-real LMI';
+result.design_type='nominal direct-data quadratic-cost SDP with fixed bounded-real constraint';
 result.robust_disturbed_data_LMI_implemented=false;
 result.K5=K5; result.gamma=gamma_val;
 result.gamma_is_optimized=gamma_is_optimized;
@@ -459,8 +421,8 @@ result.data_relative_residual=relativeDataResidual;
 result.rank_data=rankData; result.rank_compressed=rankCompressed;
 result.cond_data=condData; result.cond_compressed=condCompressed;
 result.singular_values=singularValues;
-result.Ymax=Ymax; result.eps_X=eps_X;
-result.eps_BRL=eps_BRL; result.gamma_min=gamma_min;
+result.eps_X=eps_X;
+result.eps_BRL=eps_BRL;
 result.data_file=dataFile;
 result.Q_state=Q_state; result.R_input=R_input;
 result.x_init=x_init; result.x_target=x_target;
@@ -483,64 +445,9 @@ save(resultFilename,'result');
 % Optional export of the exact nominal input-state data used for this design.
 usedDataFilename = fullfile(outdir,'SBR_Stage1_Prop5_UsedData.mat');
 save(usedDataFilename,'X0','X1','U0','Ts','Wcompress', ...
-    'X0c','X1c','U0c','rankData','condData','dataFile');
+    'X0c','X1c','U0c','rankData','condData','dataFile','gamma_bound');
 fprintf('Saved Stage 1 Prop. 5 result: %s\n',resultFilename);
 fprintf('Saved used data / SVD basis: %s\n',usedDataFilename);
 fprintf('Saved five nominal plots in: %s\n',outdir);
 end
 
-
-function [ok,cert] = p5_validate_certificate(Xnum,Ynum,gammaNum, ...
-    Zc_inv,X0c,X1c,U0c,Ew,Cz,eps_X,eps_BRL,gamma_min,Ymax)
-% Post-solve verification. Invoked after EVERY solve, including fallback.
-cert = struct('reason','Unknown numerical failure');
-ok = false;
-n = size(X0c,1);
-nu = size(U0c,1);
-nw = size(Ew,2);
-nz = size(Cz,1);
-if ~isequal(size(Xnum),[n,n]) || ...
-        ~isequal(size(Ynum),[nu,n]) || ...
-        ~isscalar(gammaNum) || ...
-        any(~isfinite([Xnum(:);Ynum(:);gammaNum]))
-    cert.reason = 'Nonfinite or incorrectly sized SDP variables';
-    return;
-end
-Xnum = (Xnum+Xnum')/2;
-Qnum = Zc_inv*[Ynum;Xnum];
-Fnum = X1c*Qnum;
-Bnum = [ Xnum,         Fnum,           Ew,                 zeros(n,nz);
-         Fnum',        Xnum,           zeros(n,nw),       Xnum*Cz';
-         Ew',          zeros(nw,n),   gammaNum*eye(nw), zeros(nw,nz);
-         zeros(nz,n),  Cz*Xnum,        zeros(nz,nw),      gammaNum*eye(nz) ];
-Bnum=(Bnum+Bnum')/2;
-minX = min(eig(Xnum));
-minB = min(eig(Bnum));
-err = norm(X0c*Qnum-Xnum,'fro');
-errY = norm(U0c*Qnum-Ynum,'fro');
-maxY = max(abs(Ynum(:)));
-
-% Positive-definiteness is checked in ABSOLUTE units, not only with
-% a scale-dependent tolerance that could conceal a negative eigenvalue.
-margin = max(1e-8,min(eps_X,eps_BRL)/100);
-if gammaNum<gamma_min-1e-9 || minX<=margin || minB<=margin || ...
-        maxY>Ymax+1e-6 || ...
-        err>1e-7*max(1,norm(Xnum,'fro')) || ...
-        errY>1e-7*max(1,norm(Ynum,'fro')) || ...
-        rcond(Xnum)<1e-12
-    cert.reason = sprintf('gamma=%g, eig(X)=%.3e, eig(BRL)=%.3e, eq=%.3e', ...
-        gammaNum,minX,minB,max(err,errY));
-    return;
-end
-Acl = Fnum/Xnum;
-rho = max(abs(eig(Acl)));
-if ~(isfinite(rho) && rho<1-1e-9)
-    cert.reason = sprintf('Unstable/near-marginal data-implied system, rho=%.9g',rho);
-    return;
-end
-cert = struct('X',Xnum,'Y',Ynum,'Q',Qnum,'F',Fnum, ...
-    'gamma',gammaNum,'BRL',Bnum,'min_eig_X',minX, ...
-    'min_eig_BRL',minB,'max_abs_Y',maxY, ...
-    'equality_residual',err,'rho',rho,'reason','Verified');
-ok=true;
-end

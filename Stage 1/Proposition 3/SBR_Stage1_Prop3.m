@@ -1,4 +1,4 @@
-function result = SBR_Stage1_Prop3()
+function result = SBR_Stage1_Prop3(gamma_bound)
 % SBR_STAGE1_PROP3  Nominal model-based dissipativity controller, Stage 1.
 %
 % Run in MATLAB:
@@ -7,7 +7,8 @@ function result = SBR_Stage1_Prop3()
 % PURPOSE
 %   1. Obtain ONE nominal model-based bounded-real controller K3 using
 %      the known ZOH-discretized plant (Ad,Bd), disturbance channel Ew,
-%      and performance output Cz. Minimize the certified l2-gain bound.
+%      and performance output Cz. Minimize the common quadratic-cost bound
+%      subject to a fixed l2-gain bound (default gamma=2.5).
 %   2. Evaluate K3 in a SEPARATE, excitation-free, disturbance-free,
 %      unsaturated 10-second stabilization experiment from +45 deg.
 %   3. Collect an OPTIONAL nominal 10-second excited input-state dataset
@@ -33,6 +34,9 @@ function result = SBR_Stage1_Prop3()
 % DEPENDENCIES
 %   YALMIP and SDPT3 for controller design. No Control System Toolbox.
 
+% Choose once for all dissipativity controllers; Prop. 4/5 inherit this
+% value from the generated dataset. Never tune independently per proposition.
+if nargin<1 || isempty(gamma_bound), gamma_bound = 2.5; end
 close all;
 scriptDir = fileparts(mfilename('fullpath'));
 if isempty(scriptDir), scriptDir = pwd; end
@@ -81,77 +85,97 @@ Cz = diag([0.2,0.05,1,0.2]);
 nw = size(Ew,2);
 nz = size(Cz,1);
 
-% Report the same optional finite-horizon cost as Props. 1 and 2
-% for NOMINAL PERFORMANCE COMPARISON ONLY. It is NOT the Prop. 3
-% synthesis objective: Prop. 3's synthesis minimizes gamma.
+% EXACT same synthesis weights as Props. 1 and 2.
 Q_state = diag([10,1,300,1]);
 R_input = eye(nu);
 
-%% 3. MODEL-BASED DISCRETE-TIME BOUNDED-REAL LMI
-if exist('sdpvar','file')~=2 || exist('optimize','file')~=2
-    error('YALMIP is required, together with the SDPT3 solver.');
-end
-
-X = sdpvar(n,n,'symmetric');
-Y = sdpvar(nu,n,'full');   % Y=K3*X; signed feedback
-% gamma is the upper bound on the discrete-time induced l2 gain.
-gamma = sdpvar(1,1);
-
-F = Ad*X + Bd*Y;          % no negative sign before Bd*Y
-BRL = [X,            F,              Ew,             zeros(n,nz);
-       F',           X,              zeros(n,nw),    X*Cz';
-       Ew',          zeros(nw,n),    gamma*eye(nw), zeros(nw,nz);
-       zeros(nz,n), Cz*X,           zeros(nz,nw),  gamma*eye(nz)];
-
-% The original numerical Prop. 3 imposed an elementwise bound of 5
-% on its gain-product decision variable. Retain the SAME bound,
-% now applied to signed Y=K3*X.
+%% 3. MODEL-BASED QUADRATIC-COST SDP WITH DISSIPATIVITY
+% Same quadratic-cost SDP as Stage 1 Props. 1 and 2.
+% P is the state Gramian bound, Y=K*P, Z_u bounds K*P*K'.
+W_regularizer = 1e-4;
+W0 = x_init*x_init' + W_regularizer*eye(n);
+eps_P = 1e-7;
+eps_stability = 1e-7;
 eps_X = 1e-5;
 eps_BRL = 1e-5;
-gamma_min = 1e-4;
-Ymax = 5;
-constraints = [X >= eps_X*eye(n), ...
-               gamma >= gamma_min, ...
-               BRL >= eps_BRL*eye(size(BRL,1)), ...
-               -Ymax <= Y <= Ymax];
-objective = gamma;
-
+% No separate bound on Y: it is scale-dependent, not a force bound.
+% Fixed gamma_bound and positive tau allow the original BRL certificate
+% X=P/tau to share the gain K=Y/P without imposing a fixed scale on P.
+assert(isscalar(gamma_bound) && isfinite(gamma_bound) && gamma_bound>0, ...
+    'Invalid common disturbance attenuation bound.');
+if exist('sdpvar','file')~=2 || exist('optimize','file')~=2
+    error('YALMIP and SDPT3 are required.');
+end
+P = sdpvar(n,n,'symmetric');
+Y = sdpvar(nu,n,'full');
+Z_u = sdpvar(nu,nu,'symmetric');
+tau = sdpvar(1,1);
+F = Ad*P + Bd*Y; % analytical model only
+LMI_stability = [P,F; F',P];
+LMI_gramian = [P-W0,F; F',P];
+LMI_effort = [Z_u,Y; Y',P];
+% Multiply the standard BRL in X=P/tau, Y_brl=Y/tau by tau>0.
+% gamma_bound is fixed, so every block is affine in the SDP variables.
+BRL_scaled = [P,F,tau*Ew,zeros(n,nz); ...
+              F',P,zeros(n,nw),P*Cz'; ...
+              tau*Ew',zeros(nw,n),gamma_bound*tau*eye(nw),zeros(nw,nz); ...
+              zeros(nz,n),Cz*P,zeros(nz,nw),gamma_bound*tau*eye(nz)];
+constraints = [P >= eps_P*eye(n), ...
+    LMI_stability >= eps_stability*eye(2*n), ...
+    LMI_gramian >= 0, LMI_effort >= 0, ...
+    tau >= 1e-8, P >= eps_X*tau*eye(n), ...
+    BRL_scaled >= eps_BRL*tau*eye(2*n+nw+nz)];
+objective = trace(Q_state*P) + trace(R_input*Z_u);
 ops = sdpsettings('solver','sdpt3','verbose',1);
 sol = optimize(constraints,objective,ops);
 if sol.problem ~= 0
-    error('Stage 1 Prop. 3 bounded-real SDP failed: %s',sol.info);
+    error('Prop. 3 quadratic-cost/dissipativity SDP failed at gamma=%g: %s. Do not silently relax the shared bound.', ...
+        gamma_bound,sol.info);
 end
 
-%% 4. NUMERICAL LMI CERTIFICATE AND SCHUR-STABILITY CHECK
-X_val = value(X);
-X_val = (X_val+X_val')/2;
-Y_val = value(Y);
-gamma_val = value(gamma);
-if any(~isfinite([X_val(:);Y_val(:);gamma_val]))
-    error('Prop. 3 SDP returned nonfinite values.');
+%% 4. VERIFY QUADRATIC-COST AND DISSIPATIVITY CERTIFICATES
+P_val = value(P); P_val = (P_val+P_val')/2;
+Y_cost = value(Y);
+Z_val = value(Z_u); Z_val = (Z_val+Z_val')/2;
+tau_val = value(tau);
+if any(~isfinite([P_val(:);Y_cost(:);Z_val(:);tau_val])) || tau_val<=0
+    error('Invalid numerical SDP certificate.');
 end
-
-F_val = Ad*X_val + Bd*Y_val;
-BRL_val = [X_val,        F_val,          Ew,                 zeros(n,nz);
-           F_val',       X_val,          zeros(n,nw),        X_val*Cz';
-           Ew',          zeros(nw,n),    gamma_val*eye(nw), zeros(nw,nz);
-           zeros(nz,n), Cz*X_val,       zeros(nz,nw),      gamma_val*eye(nz)];
+F_cost = Ad*P_val+Bd*Y_cost;
+LMI_stab_val = [P_val,F_cost;F_cost',P_val];
+LMI_gram_val = [P_val-W0,F_cost;F_cost',P_val];
+LMI_effort_val = [Z_val,Y_cost;Y_cost',P_val];
+min_eig_P = min(eig(P_val));
+min_eig_stability = min(eig((LMI_stab_val+LMI_stab_val')/2));
+min_eig_gramian = min(eig((LMI_gram_val+LMI_gram_val')/2));
+min_eig_effort = min(eig((LMI_effort_val+LMI_effort_val')/2));
+psd_tol = 1e-7*max([1,norm(LMI_gram_val,'fro'),norm(LMI_effort_val,'fro')]);
+if min_eig_P<=0 || min_eig_stability<=0 || min_eig_gramian < -psd_tol || ...
+        min_eig_effort < -psd_tol || rcond(P_val)<=1e-12
+    error('Quadratic-cost SDP numerical certificate check failed.');
+end
+% Export normalized BRL variables under the original result.X/result.Y
+% names for compatibility. result.P_val/result.Y_val are cost variables.
+X_val = P_val/tau_val;
+Y_val = Y_cost/tau_val;
+F_val = F_cost/tau_val;
+gamma_val = gamma_bound;
+BRL_val = [X_val,F_val,Ew,zeros(n,nz); ...
+           F_val',X_val,zeros(n,nw),X_val*Cz'; ...
+           Ew',zeros(nw,n),gamma_val*eye(nw),zeros(nw,nz); ...
+           zeros(nz,n),Cz*X_val,zeros(nz,nw),gamma_val*eye(nz)];
 BRL_val = (BRL_val+BRL_val')/2;
 min_eig_X = min(eig(X_val));
 min_eig_BRL = min(eig(BRL_val));
 max_abs_Y = max(abs(Y_val(:)));
-constraint_tol = 1e-6*max(1,norm(BRL_val,'fro'));
-if min_eig_X < eps_X-constraint_tol || ...
-        min_eig_BRL < eps_BRL-constraint_tol || ...
-        gamma_val < gamma_min-constraint_tol || ...
-        max_abs_Y > Ymax+constraint_tol
-    error('Prop. 3 SDP certificate check failed; reject this solution.');
+if min_eig_X < eps_X/2 || min_eig_BRL < eps_BRL/2 || rcond(X_val)<=1e-12
+    error('Normalized bounded-real certificate failed its numerical margin check.');
 end
-if rcond(X_val) <= 1e-12
-    error('Recovered X is too ill-conditioned for reliable gain extraction.');
-end
+K3 = Y_cost/P_val; % SIGNED FEEDBACK u=K*x
+P_storage = gamma_val*(X_val\eye(n));
+J_bound = trace(Q_state*P_val)+trace(R_input*Z_val);
+fprintf('Quadratic-cost bound J_bound = %.9g; fixed gamma bound = %.9g\n',J_bound,gamma_val);
 
-K3 = Y_val/X_val;          % SIGNED: u=K3*x
 Acl = Ad + Bd*K3;         % NEVER use Ad-Bd*K3
 cl_eigs = eig(Acl);
 rho_cl = max(abs(cl_eigs));
@@ -170,7 +194,7 @@ for iw = 1:numel(omega_grid)
 end
 gamma_frequency_grid = max(gain_grid);
 if gamma_frequency_grid > gamma_val+1e-4*max(1,gamma_val)
-    error('Frequency-grid gain exceeds optimized gamma: inspect BRL solution.');
+    error('Frequency-grid gain exceeds prescribed gamma: inspect BRL solution.');
 end
 
 fprintf('\n=== STAGE 1 / PROPOSITION 3: MODEL-BASED DISSIPATIVITY ===\n');
@@ -272,9 +296,11 @@ end
 % These matrices are specifically generated with K3 + u_exc, unlike
 % the OLD Prop. 4/5 Ktemp data. Do not silently mix the protocols.
 dataFilename = fullfile(outdir,'SBR_Stage1_Prop3_DataMatrix.mat');
+design_objective = 'quadratic_cost_with_fixed_dissipativity_bound';
 save(dataFilename,'X0','X1','U0','Ts','N','rank_data', ...
     'required_rank','cond_data','data_residual','u_amp', ...
-    'hold_steps','excitation_duration','u_exc');
+    'hold_steps','excitation_duration','u_exc','gamma_bound','design_objective', ...
+    'Q_state','R_input','W0','W_regularizer','K3');
 
 %% 7. FIVE STAGE 1 NOMINAL PLOTS (SAME SIGNALS AS PROP. 1/2)
 plot_t = {t_state,t_state,t_state,t_state,t_input};
@@ -300,6 +326,21 @@ end
 
 %% 8. SAVE DESIGN AND SIMULATION RESULTS FOR STAGE 2 REUSE
 result = struct();
+% Common objective and its complete certificate (not gamma minimization).
+result.design_objective = 'quadratic_cost_with_fixed_dissipativity_bound';
+result.gamma_bound = gamma_bound;
+result.gamma_is_optimized = false;
+result.P_val = P_val; result.Y_val = Y_cost; result.Z_val = Z_val;
+result.W0 = W0; result.W_regularizer = W_regularizer;
+result.J_bound = J_bound; result.tau = tau_val;
+result.P_storage = P_storage; result.BRL = BRL_val;
+result.eps_P = eps_P; result.eps_stability = eps_stability;
+result.min_eig_P = min_eig_P;
+result.min_eig_stability = min_eig_stability;
+result.min_eig_gramian = min_eig_gramian;
+result.min_eig_effort = min_eig_effort;
+result.solver_info = sol.info;
+
 result.stage = 1;
 result.proposition = 3;
 result.K3 = K3;
@@ -313,10 +354,8 @@ result.Acl = Acl; result.cl_eigs = cl_eigs; result.rho_cl = rho_cl;
 result.min_eig_X = min_eig_X;
 result.min_eig_BRL = min_eig_BRL;
 result.max_abs_Y = max_abs_Y;
-result.Ymax = Ymax;
 result.eps_X = eps_X;
 result.eps_BRL = eps_BRL;
-result.gamma_min = gamma_min;
 result.Q_state = Q_state; result.R_input = R_input;
 result.x_init = x_init; result.x_target = x_target;
 result.x_sim = x_sim; result.u_sim = u_sim;

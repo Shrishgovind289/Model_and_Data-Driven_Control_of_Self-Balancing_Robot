@@ -26,8 +26,8 @@ function result = SBR_Stage1_Prop4(dataFile)
 %
 % PERFORMANCE FORMULATION:
 %   E_w=0.05*I4; z=Cz*x; Cz=diag([0.2 0.05 1 0.2]).
-%   Minimize gamma with the SAME discrete-time scaled bounded-real LMI
-%   and Y elementwise bound as SBR_Stage1_Prop3.m.
+%   Minimize the same quadratic-cost objective as Props. 1 and 2,
+%   subject to the same prescribed gamma bound as Prop. 3.
 %   The gain bound is for zero initial state. The +45-degree test is not
 %   a verification of an induced l2 gain or a nonlinear recovery test.
 %
@@ -71,9 +71,13 @@ if isempty(dataFile) || ~isfile(dataFile)
 end
 dataFile = char(dataFile);
 fprintf('\nLoading nominal input-state data: %s\n',dataFile);
-D = load(dataFile,'X0','X1','U0','Ts');  % DO NOT import Ad or Bd.
+D = load(dataFile,'X0','X1','U0','Ts','gamma_bound','design_objective');  % DO NOT import Ad or Bd.
 required = {'X0','X1','U0','Ts'};
 assert(all(isfield(D,required)), 'Input MAT must contain X0, X1, U0, Ts.');
+assert(isfield(D,'gamma_bound') && isfield(D,'design_objective') && ...
+    strcmp(D.design_objective,'quadratic_cost_with_fixed_dissipativity_bound'), ...
+    'Regenerate the dataset with the revised Stage 1 Proposition 3 script.');
+gamma_bound = D.gamma_bound; % identical bound, no independent tuning
 X0 = D.X0; X1 = D.X1; U0 = D.U0; Ts = D.Ts;
 [n,Tdata] = size(X0);
 [nu,Tu] = size(U0);
@@ -121,70 +125,98 @@ fprintf('Recovery residual ||X1-Aest*X0-Best*U0||_F = %.3e\n',residualFro);
 fprintf('Recovered A_est = \n'); disp(A_est);
 fprintf('Recovered B_est = \n'); disp(B_est);
 
-%% 3. PROPOSITION 4 DATA-ASSISTED BOUNDED-REAL OPTIMIZATION
-% SAME performance channels and discrete-time LMI as nominal Prop. 3.
+%% 3. DATA-ASSISTED QUADRATIC-COST SDP WITH DISSIPATIVITY
 Ew = 0.05*eye(n);
 Cz = diag([0.2,0.05,1,0.2]);
-nw = size(Ew,2);
-nz = size(Cz,1);
-Q_state = diag([10,1,300,1]);   % evaluation metric only
-R_input = eye(nu);              % evaluation metric only
-x_init = [0;0;pi/4;0];
-x_target = zeros(n,1);
-
-if exist('sdpvar','file')~=2 || exist('optimize','file')~=2
-    error('YALMIP with SDPT3 is required for the bounded-real LMI.');
-end
-X = sdpvar(n,n,'symmetric');
-Y = sdpvar(nu,n,'full');       % Y=K4*X, signed feedback
-Gamma = sdpvar(1,1);
-F = A_est*X + B_est*Y;       % DATA-ASSISTED recovered model
-BRL = [ X,             F,              Ew,              zeros(n,nz);
-        F',            X,              zeros(n,nw),   X*Cz';
-        Ew',           zeros(nw,n),    Gamma*eye(nw), zeros(nw,nz);
-        zeros(nz,n),  Cz*X,           zeros(nz,nw),  Gamma*eye(nz) ];
-
+nw = size(Ew,2); nz = size(Cz,1);
+Q_state = diag([10,1,300,1]); R_input = eye(nu);
+x_init = [0;0;pi/4;0]; x_target = zeros(n,1);
+% Same quadratic-cost SDP as Stage 1 Props. 1 and 2.
+% P is the state Gramian bound, Y=K*P, Z_u bounds K*P*K'.
+W_regularizer = 1e-4;
+W0 = x_init*x_init' + W_regularizer*eye(n);
+eps_P = 1e-7;
+eps_stability = 1e-7;
 eps_X = 1e-5;
 eps_BRL = 1e-5;
-gamma_min = 1e-4;
-Ymax = 5;  % identical to Stage 1 Prop. 3 (elementwise, not gain bound)
-constraints = [X >= eps_X*eye(n), ...
-               Gamma >= gamma_min, ...
-               BRL >= eps_BRL*eye(size(BRL,1)), ...
-               -Ymax <= Y <= Ymax];
+% No separate bound on Y: it is scale-dependent, not a force bound.
+% Fixed gamma_bound and positive tau allow the original BRL certificate
+% X=P/tau to share the gain K=Y/P without imposing a fixed scale on P.
+assert(isscalar(gamma_bound) && isfinite(gamma_bound) && gamma_bound>0, ...
+    'Invalid common disturbance attenuation bound.');
+if exist('sdpvar','file')~=2 || exist('optimize','file')~=2
+    error('YALMIP and SDPT3 are required.');
+end
+P = sdpvar(n,n,'symmetric');
+Y = sdpvar(nu,n,'full');
+Z_u = sdpvar(nu,nu,'symmetric');
+tau = sdpvar(1,1);
+F = A_est*P + B_est*Y; % recovered model only
+LMI_stability = [P,F; F',P];
+LMI_gramian = [P-W0,F; F',P];
+LMI_effort = [Z_u,Y; Y',P];
+% Multiply the standard BRL in X=P/tau, Y_brl=Y/tau by tau>0.
+% gamma_bound is fixed, so every block is affine in the SDP variables.
+BRL_scaled = [P,F,tau*Ew,zeros(n,nz); ...
+              F',P,zeros(n,nw),P*Cz'; ...
+              tau*Ew',zeros(nw,n),gamma_bound*tau*eye(nw),zeros(nw,nz); ...
+              zeros(nz,n),Cz*P,zeros(nz,nw),gamma_bound*tau*eye(nz)];
+constraints = [P >= eps_P*eye(n), ...
+    LMI_stability >= eps_stability*eye(2*n), ...
+    LMI_gramian >= 0, LMI_effort >= 0, ...
+    tau >= 1e-8, P >= eps_X*tau*eye(n), ...
+    BRL_scaled >= eps_BRL*tau*eye(2*n+nw+nz)];
+objective = trace(Q_state*P) + trace(R_input*Z_u);
 ops = sdpsettings('solver','sdpt3','verbose',1);
-sol = optimize(constraints,Gamma,ops);
+sol = optimize(constraints,objective,ops);
 if sol.problem ~= 0
-    error('Stage 1 Prop. 4 data-assisted SDP failed: %s',sol.info);
+    error('Prop. 4 quadratic-cost/dissipativity SDP failed at gamma=%g: %s. Do not silently relax the shared bound.', ...
+        gamma_bound,sol.info);
 end
 
-%% 4. VERIFY THE RECOVERED-MODEL CERTIFICATE AND GAIN
-X_val = value(X); X_val = (X_val+X_val')/2;
-Y_val = value(Y);
-gamma_val = value(Gamma);
-if any(~isfinite([X_val(:);Y_val(:);gamma_val]))
-    error('Solver returned a nonfinite certificate.');
+%% 4. VERIFY QUADRATIC-COST AND DISSIPATIVITY CERTIFICATES
+P_val = value(P); P_val = (P_val+P_val')/2;
+Y_cost = value(Y);
+Z_val = value(Z_u); Z_val = (Z_val+Z_val')/2;
+tau_val = value(tau);
+if any(~isfinite([P_val(:);Y_cost(:);Z_val(:);tau_val])) || tau_val<=0
+    error('Invalid numerical SDP certificate.');
 end
-F_val = A_est*X_val+B_est*Y_val;
-BRL_val = [ X_val,         F_val,             Ew,               zeros(n,nz);
-            F_val',        X_val,             zeros(n,nw),     X_val*Cz';
-            Ew',           zeros(nw,n),       gamma_val*eye(nw), zeros(nw,nz);
-            zeros(nz,n),   Cz*X_val,          zeros(nz,nw),    gamma_val*eye(nz) ];
+F_cost = A_est*P_val+B_est*Y_cost;
+LMI_stab_val = [P_val,F_cost;F_cost',P_val];
+LMI_gram_val = [P_val-W0,F_cost;F_cost',P_val];
+LMI_effort_val = [Z_val,Y_cost;Y_cost',P_val];
+min_eig_P = min(eig(P_val));
+min_eig_stability = min(eig((LMI_stab_val+LMI_stab_val')/2));
+min_eig_gramian = min(eig((LMI_gram_val+LMI_gram_val')/2));
+min_eig_effort = min(eig((LMI_effort_val+LMI_effort_val')/2));
+psd_tol = 1e-7*max([1,norm(LMI_gram_val,'fro'),norm(LMI_effort_val,'fro')]);
+if min_eig_P<=0 || min_eig_stability<=0 || min_eig_gramian < -psd_tol || ...
+        min_eig_effort < -psd_tol || rcond(P_val)<=1e-12
+    error('Quadratic-cost SDP numerical certificate check failed.');
+end
+% Export normalized BRL variables under the original result.X/result.Y
+% names for compatibility. result.P_val/result.Y_val are cost variables.
+X_val = P_val/tau_val;
+Y_val = Y_cost/tau_val;
+F_val = F_cost/tau_val;
+gamma_val = gamma_bound;
+BRL_val = [X_val,F_val,Ew,zeros(n,nz); ...
+           F_val',X_val,zeros(n,nw),X_val*Cz'; ...
+           Ew',zeros(nw,n),gamma_val*eye(nw),zeros(nw,nz); ...
+           zeros(nz,n),Cz*X_val,zeros(nz,nw),gamma_val*eye(nz)];
 BRL_val = (BRL_val+BRL_val')/2;
 min_eig_X = min(eig(X_val));
 min_eig_BRL = min(eig(BRL_val));
 max_abs_Y = max(abs(Y_val(:)));
-constraintTol = 1e-6*max(1,norm(BRL_val,'fro'));
-if min_eig_X < eps_X-constraintTol || ...
-        min_eig_BRL < eps_BRL-constraintTol || ...
-        gamma_val < gamma_min-constraintTol || max_abs_Y>Ymax+constraintTol
-    error('Prop. 4 bounded-real certificate failed numerical checks.');
+if min_eig_X < eps_X/2 || min_eig_BRL < eps_BRL/2 || rcond(X_val)<=1e-12
+    error('Normalized bounded-real certificate failed its numerical margin check.');
 end
-if rcond(X_val)<=1e-12
-    error('Recovered X is too ill-conditioned to obtain K4.');
-end
+K4 = Y_cost/P_val; % SIGNED FEEDBACK u=K*x
+P_storage = gamma_val*(X_val\eye(n));
+J_bound = trace(Q_state*P_val)+trace(R_input*Z_val);
+fprintf('Quadratic-cost bound J_bound = %.9g; fixed gamma bound = %.9g\n',J_bound,gamma_val);
 
-K4 = Y_val/X_val;         % SIGNED GAIN: u(k)=K4*x(k)
 Acl_est = A_est+B_est*K4;
 cl_eigs_est = eig(Acl_est);
 rho_est = max(abs(cl_eigs_est));
@@ -279,7 +311,7 @@ final_state_norm = norm(final_state);
 peak_u = max(abs(u_sim(:)));
 state_cost = sum(sum(x_sim(:,1:N).*(Q_state*x_sim(:,1:N))));
 control_cost = sum(sum(u_sim.*(R_input*u_sim)));
-J_10s = state_cost+control_cost; % actual realized cost, NOT the objective
+J_10s = state_cost+control_cost; % realized finite-horizon cost, not J_bound
 settling_tolerances = [0.01;0.01;deg2rad(1);deg2rad(1)];
 within = all(bsxfun(@le,abs(x_sim),settling_tolerances),1);
 settling_time = NaN;
@@ -326,6 +358,21 @@ end
 
 %% 8. SAVE FOR LATER STAGE 2 PROP. 4 (SAME STYLE AS PROP. 3)
 result = struct();
+% Common objective and its complete certificate (not gamma minimization).
+result.design_objective = 'quadratic_cost_with_fixed_dissipativity_bound';
+result.gamma_bound = gamma_bound;
+result.gamma_is_optimized = false;
+result.P_val = P_val; result.Y_val = Y_cost; result.Z_val = Z_val;
+result.W0 = W0; result.W_regularizer = W_regularizer;
+result.J_bound = J_bound; result.tau = tau_val;
+result.P_storage = P_storage; result.BRL = BRL_val;
+result.eps_P = eps_P; result.eps_stability = eps_stability;
+result.min_eig_P = min_eig_P;
+result.min_eig_stability = min_eig_stability;
+result.min_eig_gramian = min_eig_gramian;
+result.min_eig_effort = min_eig_effort;
+result.solver_info = sol.info;
+
 result.stage=1; result.proposition=4;
 result.K4=K4; result.gamma=gamma_val;
 result.A_est=A_est; result.B_est=B_est;
@@ -337,8 +384,8 @@ result.Acl=Acl_true; result.cl_eigs=cl_eigs_true; result.rho_cl=rho_true;
 result.Ew=Ew; result.Cz=Cz;
 result.X=X_val; result.Y=Y_val;
 result.min_eig_X=min_eig_X; result.min_eig_BRL=min_eig_BRL;
-result.Ymax=Ymax; result.eps_X=eps_X;
-result.eps_BRL=eps_BRL; result.gamma_min=gamma_min;
+result.eps_X=eps_X;
+result.eps_BRL=eps_BRL;
 result.gamma_est_grid=gamma_est_grid;
 result.gamma_true_grid=gamma_true_grid;
 result.rank_data=rankData; result.cond_data=condData;
