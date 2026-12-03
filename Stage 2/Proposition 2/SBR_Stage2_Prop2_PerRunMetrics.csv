@@ -1,0 +1,2 @@
+Run,Inertia_kgm2,Friction_Nsm,ClosedLoopSpectralRadius,SchurStable,Diverged,SettledAt10,SettledAt20BeforeDisturbance,SettledAt30,OriginSettlingTime_s,FiveMeterSettlingTime_s,RecoveryTimeAfter20_s,PositionTrackingRMSE_10to20_m,VelocityTrackingRMSE_10to15_mps,FinalPositionError_m,PeakAbsForce_N,TrackingCost_J30
+1,0.00707606081522179,0.0965012902523777,0.990353247923961,1,0,1,0,1,5.92,NaN,5.67,0.263070674453857,0.346119737863041,0.000124708942720098,25.1688129225492,12741.0711184416
